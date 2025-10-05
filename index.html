@@ -238,15 +238,16 @@
       
       // If no camera selected (placeholder option), reset state
       if (!selectedDeviceId) {
+        // Close any existing probe stream
+        stopStream(probeStream); 
+        probeStream = null;
+
         els.modeSel.innerHTML = '<option>(select a camera first)</option>';
         els.modeSel.disabled = true;
         els.startBtn.disabled = true;
         els.status.textContent = 'Select a camera.';
         hideError();
         
-        // Close any existing probe stream
-        stopStream(probeStream); 
-        probeStream = null;
         return;
       }
       
