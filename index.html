@@ -1,0 +1,426 @@
+<!doctype html>
+<!--
+  Minimal Camera Viewer
+  ---------------------
+  What this does:
+    1) Asks for camera permission so we can read device labels & capabilities.
+    2) Lists available video input devices (cameras).
+    3) After selecting a camera, probes its capabilities and shows only tested-good
+       resolution × frame-rate modes.
+    4) After picking a mode, it shows a clean, full-window preview with no UI.
+
+  Why it works:
+    - Browsers don't expose a definitive list of every "native" mode. Instead,
+      we query the selected camera track's capabilities (ranges) and *probe*
+      likely modes by calling applyConstraints with exact width/height/fps.
+      If a probe succeeds, we include that mode in the menu.
+    - For best fit without cropping, we use CSS:
+          video { width: 100vw; height: 100vh; object-fit: contain; }
+      This preserves the full image and centers it, adapting on window resize.
+
+  Performance notes:
+    - We reuse a single probing stream and call track.applyConstraints() to test
+      modes rather than starting/stopping many streams.
+    - We stop all tracks we no longer need to release the camera promptly.
+
+  No overlays:
+    - Once the user chooses a mode, we remove the menus entirely so the feed
+      is the only thing on screen. Reload the page to choose again.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Minimal Camera Viewer</title>
+  <style>
+    :root {
+      --bg: #0b0b0b;
+      --fg: #e6e6e6;
+      --muted: #9aa0a6;
+      --accent: #6aa0ff;
+      --card: #151515;
+      --radius: 14px;
+    }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    }
+    /* Centered setup UI */
+    .stage {
+      min-height: 100%;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .card {
+      width: min(640px, 92vw);
+      background: var(--card);
+      border-radius: var(--radius);
+      box-shadow: 0 10px 40px rgba(0,0,0,0.35), 0 2px 10px rgba(0,0,0,0.25);
+      padding: 18px 18px 12px;
+    }
+    h1 {
+      font-size: 18px;
+      margin: 0 0 12px;
+      font-weight: 650;
+    }
+    p.note {
+      margin: 6px 0 16px;
+      color: var(--muted);
+    }
+    .row { display: grid; gap: 10px; margin: 10px 0 14px; }
+    label { font-weight: 600; }
+    select, button {
+      appearance: none;
+      border: 1px solid #2a2a2a;
+      background: #101010;
+      color: var(--fg);
+      padding: 12px 12px;
+      border-radius: 12px;
+      font: inherit;
+      outline: none;
+    }
+    select:focus, button:focus { border-color: var(--accent); }
+    button.primary {
+      background: linear-gradient(180deg, #1a66ff, #164bcc);
+      border: none;
+      cursor: pointer;
+      font-weight: 650;
+    }
+    button[disabled] { opacity: 0.5; cursor: not-allowed; }
+
+    /* Full-window video when playing */
+    .viewer {
+      position: fixed;
+      inset: 0;
+      background: black; /* letterbox/pillarbox bars */
+      display: none;     /* becomes block when showing video */
+    }
+    video {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;   /* never crop; always best-fit */
+      object-position: center center;
+      background: black;
+    }
+
+    .err {
+      color: #ff7b7b;
+      background: #2b1111;
+      border: 1px solid #552222;
+      padding: 8px 10px;
+      border-radius: 10px;
+      margin-top: 8px;
+      white-space: pre-wrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    .muted { color: var(--muted); }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      opacity: 0.9;
+    }
+  </style>
+</head>
+<body>
+  <!-- Setup UI -->
+  <main id="setup" class="stage" aria-live="polite">
+    <section class="card">
+      <h1>Camera Viewer</h1>
+      <p class="note">1) Pick a camera. 2) Pick a resolution × FPS. 3) Enjoy a clean, full-window feed. Reload to choose again.</p>
+
+      <div class="row">
+        <label for="cameraSel">Camera</label>
+        <select id="cameraSel" disabled></select>
+      </div>
+
+      <div class="row">
+        <label for="modeSel">Resolution × FPS</label>
+        <select id="modeSel" disabled>
+          <option>(select a camera first)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <button id="startBtn" class="primary" disabled>Start</button>
+        <div id="status" class="mono muted"></div>
+        <div id="error" class="err" style="display:none"></div>
+      </div>
+
+      <p class="note">Tip: Some devices expose ranges (e.g., width 640–1920). We quickly test common modes with the chosen camera and list only those that work.</p>
+    </section>
+  </main>
+
+  <!-- Full-screen viewer (no chrome) -->
+  <div id="viewer" class="viewer" role="region" aria-label="Camera Preview">
+    <video id="video" autoplay playsinline></video>
+  </div>
+
+  <script>
+    // Utility: stop all tracks on a MediaStream
+    function stopStream(stream) {
+      if (!stream) return;
+      stream.getTracks().forEach(t => t.stop());
+    }
+
+    const els = {
+      cameraSel: document.getElementById('cameraSel'),
+      modeSel:   document.getElementById('modeSel'),
+      startBtn:  document.getElementById('startBtn'),
+      status:    document.getElementById('status'),
+      error:     document.getElementById('error'),
+      setup:     document.getElementById('setup'),
+      viewer:    document.getElementById('viewer'),
+      video:     document.getElementById('video'),
+    };
+
+    let permissionStream = null;  // initial permission-grant stream
+    let probeStream = null;       // stream used for capability probing
+    let finalStream = null;       // final playback stream
+    let selectedDeviceId = null;
+    let selectedMode = null;
+
+    // Reasonable mode candidates to test. We’ll filter by capabilities and then probe.
+    const COMMON_RES = [
+      [3840,2160], [2560,1440], [1920,1080], [1600,900], [1280,720],
+      [1024,576],  [960,540],   [854,480],   [800,600],  [640,480]
+    ];
+    const COMMON_FPS = [60, 30, 24, 15];
+
+    // Show human-friendly labels like "1920×1080 @ 30"
+    function modeLabel(m) {
+      return `${m.width}×${m.height} @ ${m.frameRate}`;
+    }
+
+    // On load: ask for generic permission, then list cameras
+    (async function init() {
+      try {
+        els.status.textContent = 'Requesting camera permission…';
+        permissionStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+
+        // After permission, enumerate labeled devices
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const cams = devices.filter(d => d.kind === 'videoinput');
+
+        els.cameraSel.innerHTML = '';
+        if (cams.length === 0) {
+          throw new Error('No cameras detected.');
+        }
+        for (const d of cams) {
+          const opt = document.createElement('option');
+          opt.value = d.deviceId;
+          opt.textContent = d.label || `Camera ${els.cameraSel.length + 1}`;
+          els.cameraSel.appendChild(opt);
+        }
+        els.cameraSel.disabled = false;
+        els.status.textContent = 'Select a camera.';
+      } catch (err) {
+        showError(err);
+      }
+    })();
+
+    // When a camera is chosen, open a probe stream and scan modes
+    els.cameraSel.addEventListener('change', async () => {
+      selectedDeviceId = els.cameraSel.value;
+      els.modeSel.innerHTML = '<option>Scanning supported modes…</option>';
+      els.modeSel.disabled = true;
+      els.startBtn.disabled = true;
+      els.status.textContent = 'Opening camera for capability probe…';
+      hideError();
+
+      // Close prior probe stream, keep permission stream for now
+      stopStream(probeStream); probeStream = null;
+
+      try {
+        // Open a minimal stream for the selected device (no constraints yet)
+        probeStream = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: selectedDeviceId } },
+          audio: false
+        });
+        const track = probeStream.getVideoTracks()[0];
+        const caps = track.getCapabilities ? track.getCapabilities() : null;
+
+        // Build candidate list from capabilities (ranges), intersect with COMMON_RES/FPS
+        let candidates = [];
+        if (caps && caps.width && caps.height) {
+          // Filter resolutions inside supported ranges
+          const resInside = COMMON_RES.filter(([w,h]) =>
+            w >= (caps.width.min ?? 0) && w <= (caps.width.max ?? 10000) &&
+            h >= (caps.height.min ?? 0) && h <= (caps.height.max ?? 10000)
+          );
+
+          // If no common matches, try max native-ish (use max with common ARs)
+          const extras = [];
+          if (caps.width.max && caps.height.max) {
+            const maxW = caps.width.max, maxH = caps.height.max;
+            // Try keeping popular aspect ratios if possible
+            const ratios = [[16,9],[4,3]];
+            for (const [rw,rh] of ratios) {
+              const w = Math.min(maxW, Math.round(Math.floor(maxH * (rw/rh)))); // fit by height
+              const h = Math.min(maxH, Math.round(Math.floor(w * (rh/rw))));
+              if (w >= (caps.width.min??0) && h >= (caps.height.min??0)) {
+                extras.push([w,h]);
+              }
+            }
+            // Also include the raw max if sensible
+            extras.push([maxW, maxH]);
+          }
+
+          const fpsInside = COMMON_FPS.filter(f =>
+            !caps.frameRate || (f >= (caps.frameRate.min ?? 0) && f <= (caps.frameRate.max ?? 999))
+          );
+
+          // Make unique resolution list (common first, then extras)
+          const resSet = new Map();
+          [...resInside, ...extras].forEach(([w,h]) => resSet.set(`${w}x${h}`, [w,h]));
+
+          for (const [key, [w,h]] of resSet) {
+            for (const f of fpsInside.length ? fpsInside : COMMON_FPS) {
+              candidates.push({ width: w, height: h, frameRate: f });
+            }
+          }
+        } else {
+          // Fallback: probe a small curated set without capability hints
+          for (const [w,h] of COMMON_RES) {
+            for (const f of COMMON_FPS) candidates.push({ width:w, height:h, frameRate:f });
+          }
+        }
+
+        // Probe: try applyConstraints with exact values; keep only those that succeed
+        els.status.textContent = `Probing ${candidates.length} modes…`;
+        const supported = [];
+        // Save current settings to restore after each probe
+        const baseSettings = track.getSettings ? track.getSettings() : {};
+        for (const m of candidates) {
+          try {
+            await track.applyConstraints({
+              width:     { exact: m.width },
+              height:    { exact: m.height },
+              frameRate: { exact: m.frameRate }
+            });
+            // Verify the track actually switched to these settings
+            const s = track.getSettings ? track.getSettings() : {};
+            if (Math.abs((s.width ?? 0) - m.width) <= 2 &&
+                Math.abs((s.height ?? 0) - m.height) <= 2) {
+              supported.push(m);
+            }
+          } catch (_) {
+            // ignore unsupported mode
+          } finally {
+            // Restore baseline (best-effort)
+            try {
+              await track.applyConstraints({
+                width:     baseSettings.width ? { ideal: baseSettings.width } : undefined,
+                height:    baseSettings.height ? { ideal: baseSettings.height } : undefined,
+                frameRate: baseSettings.frameRate ? { ideal: baseSettings.frameRate } : undefined
+              });
+            } catch {}
+          }
+        }
+
+        // Sort: bigger resolutions first; then higher fps
+        supported.sort((a,b) =>
+          (b.width*b.height - a.width*a.height) || (b.frameRate - a.frameRate)
+        );
+
+        // Populate menu
+        els.modeSel.innerHTML = '';
+        if (supported.length === 0) {
+          els.modeSel.innerHTML = '<option>(no tested-good modes; try Start anyway)</option>';
+          els.modeSel.disabled = false;
+          els.startBtn.disabled = false;
+          els.status.textContent = 'No tested-good modes found; the camera may still work with browser defaults.';
+        } else {
+          for (const m of supported) {
+            const opt = document.createElement('option');
+            opt.value = JSON.stringify(m);
+            opt.textContent = modeLabel(m);
+            els.modeSel.appendChild(opt);
+          }
+          els.modeSel.disabled = false;
+          els.startBtn.disabled = false;
+          els.status.textContent = `Found ${supported.length} working modes. Select one and press Start.`;
+        }
+      } catch (err) {
+        showError(err);
+      }
+    });
+
+    // Track mode selection
+    els.modeSel.addEventListener('change', () => {
+      try {
+        selectedMode = JSON.parse(els.modeSel.value);
+      } catch {
+        selectedMode = null;
+      }
+    });
+
+    // Start playback with the chosen mode, hide UI, show video only
+    els.startBtn.addEventListener('click', async () => {
+      hideError();
+      els.startBtn.disabled = true;
+
+      try {
+        // Close permission & probe streams (we’ll open a fresh final stream)
+        stopStream(probeStream); probeStream = null;
+        stopStream(permissionStream); permissionStream = null;
+
+        const videoConstraints = selectedMode
+          ? {
+              deviceId: { exact: selectedDeviceId },
+              width:     { exact: selectedMode.width },
+              height:    { exact: selectedMode.height },
+              frameRate: { exact: selectedMode.frameRate }
+            }
+          : { deviceId: { exact: selectedDeviceId } };
+
+        finalStream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false
+        });
+
+        // Switch to clean viewer
+        els.setup.remove();                // no overlays remain
+        els.viewer.style.display = 'block';
+        els.video.srcObject = finalStream;
+
+        // Autoplay hint: ensure playback starts
+        await els.video.play().catch(()=>{ /* ignore */ });
+
+        // On page unload, release camera
+        window.addEventListener('pagehide', () => stopStream(finalStream), { once: true });
+      } catch (err) {
+        showError(err);
+        els.startBtn.disabled = false;
+      }
+    });
+
+    function showError(err) {
+      console.error(err);
+      els.error.textContent = (err && err.message) ? err.message : String(err);
+      els.error.style.display = 'block';
+      els.status.textContent = '';
+    }
+    function hideError() {
+      els.error.style.display = 'none';
+      els.error.textContent = '';
+    }
+
+    // If the user changes connected cameras mid-session, let them reload to refresh the list
+    navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+      els.status.textContent = 'Device change detected. Reload to refresh cameras.';
+    });
+
+    // Clean up initial permission stream if user never selects a camera
+    window.addEventListener('beforeunload', () => {
+      stopStream(permissionStream);
+      stopStream(probeStream);
+    });
+  </script>
+</body>
+</html>
