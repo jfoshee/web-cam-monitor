@@ -333,8 +333,8 @@
                 Math.abs((s.height ?? 0) - m.height) <= 2) {
               supported.push(m);
             }
-          } catch (_) {
-            // ignore unsupported mode
+          } catch (ex) {
+            console.log(`Mode not supported: ${modeLabel(m)}`, ex);
           } finally {
             // Restore baseline (best-effort)
             try {
