@@ -211,10 +211,18 @@
         if (cams.length === 0) {
           throw new Error('No cameras detected.');
         }
+        
+        // Add default placeholder option
+        const placeholderOpt = document.createElement('option');
+        placeholderOpt.value = '';
+        placeholderOpt.textContent = '(select a camera)';
+        placeholderOpt.selected = true;
+        els.cameraSel.appendChild(placeholderOpt);
+        
         for (const d of cams) {
           const opt = document.createElement('option');
           opt.value = d.deviceId;
-          opt.textContent = d.label || `Camera ${els.cameraSel.length + 1}`;
+          opt.textContent = d.label || `Camera ${els.cameraSel.length}`;
           els.cameraSel.appendChild(opt);
         }
         els.cameraSel.disabled = false;
@@ -227,6 +235,21 @@
     // When a camera is chosen, open a probe stream and scan modes
     els.cameraSel.addEventListener('change', async () => {
       selectedDeviceId = els.cameraSel.value;
+      
+      // If no camera selected (placeholder option), reset state
+      if (!selectedDeviceId) {
+        els.modeSel.innerHTML = '<option>(select a camera first)</option>';
+        els.modeSel.disabled = true;
+        els.startBtn.disabled = true;
+        els.status.textContent = 'Select a camera.';
+        hideError();
+        
+        // Close any existing probe stream
+        stopStream(probeStream); 
+        probeStream = null;
+        return;
+      }
+      
       els.modeSel.innerHTML = '<option>Scanning supported modes…</option>';
       els.modeSel.disabled = true;
       els.startBtn.disabled = true;
